@@ -213,7 +213,7 @@ def ping_host(host, interface, ip_version=None):
     """
 
     command = [
-        "/usr/bin/ping"
+        "ping"
     ]
 
     if ip_version == 4:
@@ -254,7 +254,7 @@ def get_latency(host, interface):
     """
 
     command = [
-        "/usr/bin/ping",
+        "ping",
         "-4",
         "-I", interface,
         "-c", "1",
