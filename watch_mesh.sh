@@ -1,22 +1,39 @@
 #!/bin/bash
 
-cd ~/MONITOR_MESH || exit 1
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+HOSTNAME="$(hostname)"
 
-watch -n 1 '
-f=monitor_mesh_pi-zero.csv
+# Find this host's current monitor CSV symlink
+FILE=$(find "$SCRIPT_DIR" -maxdepth 1 -type l \
+    -name "monitor_mesh_${HOSTNAME}_*.csv" \
+    | head -n 1)
 
-tail -n 15 "$f" |
-awk -F, '"'"'
+if [ -z "$FILE" ]; then
+    echo "No active monitor CSV found for ${HOSTNAME}"
+    echo
+    echo "Expected something like:"
+    echo "  monitor_mesh_${HOSTNAME}_wlan0.csv"
+    echo "  monitor_mesh_${HOSTNAME}_eth0.csv"
+    exit 1
+fi
+
+echo "Watching: $FILE"
+sleep 1
+
+watch -n 1 "
+tail -n 15 \"$FILE\" |
+awk -F, '
 BEGIN {
-    printf "%-8s %4s %-4s %4s %-4s %-4s | %-4s %4s | %-4s %4s | %-4s %4s\n",
-           "Time","Sig","WiFi","Lat","IPv4","IPv6",
-           "0460","Loss","08B0","Loss","85D0","Loss"
+    printf \"%-8s %-4s %4s %-4s %4s %-4s %-4s | %-4s %4s | %-4s %4s | %-4s %4s\n\",
+           \"Time\",\"Int\",\"Sig\",\"Link\",\"Lat\",\"IPv4\",\"IPv6\",
+           \"0460\",\"Loss\",\"08B0\",\"Loss\",\"85D0\",\"Loss\"
 }
 NR > 1 {
-    split($1,d," ")
+    split(\$1,d,\" \")
 
-    printf "%-8s %4s %-4s %4s %-4s %-4s | %-4s %3s%% | %-4s %3s%% | %-4s %3s%%\n",
-           d[2],$5,$6,$7,$10,$11,
-           $12,$13,$14,$15,$16,$17
-}'"'"'
-'
+    printf \"%-8s %-4s %4s %-4s %4s %-4s %-4s | %-4s %3s%% | %-4s %3s%% | %-4s %3s%%\n\",
+           d[2],\$6,\$5,\$7,\$8,\$11,\$12,
+           \$13,\$14,\$15,\$16,\$17,\$18
+}'
+"
+``

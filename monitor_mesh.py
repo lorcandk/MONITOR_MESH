@@ -1,87 +1,499 @@
+#!/usr/bin/env python3
+
+import argparse
+import csv
 import os
-import subprocess
 import re
-from datetime import datetime
+import subprocess
 from collections import deque
+from datetime import datetime
 
 
-### Function to check validity of IP address ###
-def is_valid_ipv4(ip):
-    ipv4_pattern = r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$'
+###########################################################
+# Configuration
+###########################################################
 
-    if re.match(ipv4_pattern, ip):
-        octets = ip.split('.')
-
-        for octet in octets:
-            if not (0 <= int(octet) <= 255):
-                return False
-
-        return True
-
-    return False
+LOSS_WINDOW = 50
+PING_TIMEOUT = 2
 
 
-### Get Extender MAC addresses from file ###
+###########################################################
+# Functions
+###########################################################
 
-absolute_path = os.path.dirname(os.path.abspath(__file__))
-devices_file = absolute_path + "/mesh_devices.txt"
+def is_valid_ipv4(ip_address):
+    """Return True if ip_address is a valid IPv4 address."""
+
+    ipv4_pattern = r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$"
+
+    if not re.match(ipv4_pattern, ip_address):
+        return False
+
+    octets = ip_address.split(".")
+
+    for octet in octets:
+        if not 0 <= int(octet) <= 255:
+            return False
+
+    return True
+
+
+def normalise_mac(mac_address):
+    """Normalise a MAC address for comparison."""
+
+    return mac_address.strip().lower().replace("-", ":")
+
+
+def run_command(command):
+    """
+    Run a command and return stripped stdout.
+
+    Return an empty string if the command fails.
+    """
+
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False
+        )
+
+        if result.returncode == 0:
+            return result.stdout.strip()
+
+    except (subprocess.SubprocessError, OSError):
+        pass
+
+    return ""
+
+
+def get_interface_ipv4(interface):
+    """Return the first IPv4 address configured on the interface."""
+
+    output = run_command(
+        [
+            "/usr/sbin/ip",
+            "-4",
+            "-o",
+            "addr",
+            "show",
+            "dev",
+            interface
+        ]
+    )
+
+    for line in output.splitlines():
+        fields = line.split()
+
+        if "inet" not in fields:
+            continue
+
+        try:
+            inet_index = fields.index("inet")
+            ip_address = fields[inet_index + 1].split("/")[0]
+
+            if is_valid_ipv4(ip_address):
+                return ip_address
+
+        except (ValueError, IndexError):
+            continue
+
+    return ""
+
+
+def get_interface_gateway(interface):
+    """
+    Return the default gateway associated with the interface.
+
+    An empty value is expected if wlan0 uses dhcpcd 'nogateway'.
+    """
+
+    output = run_command(
+        [
+            "/usr/sbin/ip",
+            "-4",
+            "route",
+            "show",
+            "default",
+            "dev",
+            interface
+        ]
+    )
+
+    for line in output.splitlines():
+        fields = line.split()
+
+        if "via" not in fields:
+            continue
+
+        try:
+            gateway = fields[fields.index("via") + 1]
+
+            if is_valid_ipv4(gateway):
+                return gateway
+
+        except (ValueError, IndexError):
+            continue
+
+    return ""
+
+
+def get_wifi_information(interface):
+    """
+    Return BSSID, ESSID, frequency and signal.
+
+    For Ethernet or another non-wireless interface, return '-'
+    for all four fields.
+    """
+
+    wireless_path = f"/sys/class/net/{interface}/wireless"
+
+    if not os.path.isdir(wireless_path):
+        return "-", "-", "-", "-"
+
+    bssid = run_command(
+        [
+            "/sbin/iwgetid",
+            interface,
+            "-a",
+            "-r"
+        ]
+    )
+
+    essid = run_command(
+        [
+            "/sbin/iwgetid",
+            interface,
+            "-r"
+        ]
+    )
+
+    iwconfig_output = run_command(
+        [
+            "/sbin/iwconfig",
+            interface
+        ]
+    )
+
+    signal = "-"
+    frequency = "-"
+
+    signal_match = re.search(
+        r"Signal level[=:](-?\d+)\s*dBm",
+        iwconfig_output
+    )
+
+    if signal_match:
+        signal = signal_match.group(1)
+
+    frequency_match = re.search(
+        r"Frequency[:=]([0-9.]+)\s*GHz",
+        iwconfig_output
+    )
+
+    if frequency_match:
+        frequency = frequency_match.group(1)
+
+    if not bssid:
+        bssid = "-"
+
+    if not essid:
+        essid = "-"
+
+    return bssid, essid, frequency, signal
+
+
+def ping_host(host, interface, ip_version=None):
+    """
+    Ping a host once through the selected interface.
+
+    Return True when the ping succeeds.
+    """
+
+    command = [
+        "/usr/bin/ping"
+    ]
+
+    if ip_version == 4:
+        command.append("-4")
+
+    elif ip_version == 6:
+        command.append("-6")
+
+    command.extend(
+        [
+            "-I", interface,
+            "-c", "1",
+            "-W", str(PING_TIMEOUT),
+            host
+        ]
+    )
+
+    try:
+        result = subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=PING_TIMEOUT + 3,
+            check=False
+        )
+
+        return result.returncode == 0
+
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def get_latency(host, interface):
+    """
+    Ping an IPv4 host and return latency in milliseconds.
+
+    Return '-' if the ping fails or latency cannot be extracted.
+    """
+
+    command = [
+        "/usr/bin/ping",
+        "-4",
+        "-I", interface,
+        "-c", "1",
+        "-W", str(PING_TIMEOUT),
+        host
+    ]
+
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=PING_TIMEOUT + 3,
+            check=False
+        )
+
+        if result.returncode != 0:
+            return "-"
+
+        latency_match = re.search(
+            r"time[=<]([0-9.]+)\s*ms",
+            result.stdout
+        )
+
+        if latency_match:
+            return latency_match.group(1)
+
+    except (subprocess.SubprocessError, OSError):
+        pass
+
+    return "-"
+
+
+def scan_subnet(subnet, interface):
+    """Run nmap to populate the neighbour table."""
+
+    command = [
+        "/usr/bin/nmap",
+        "-sn",
+        "-n",
+        "-e", interface,
+        f"{subnet}.1-253"
+    ]
+
+    try:
+        subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+            check=False
+        )
+
+    except (subprocess.SubprocessError, OSError) as error:
+        print(f"Network scan error: {error}")
+
+
+def get_neighbour_table(interface):
+    """
+    Return a dictionary mapping MAC addresses to IPv4 addresses
+    from the selected interface's neighbour table.
+    """
+
+    neighbours = {}
+
+    output = run_command(
+        [
+            "/usr/sbin/ip",
+            "neigh",
+            "show",
+            "dev",
+            interface
+        ]
+    )
+
+    for line in output.splitlines():
+        fields = line.split()
+
+        if not fields or "lladdr" not in fields:
+            continue
+
+        try:
+            ip_address = fields[0]
+            mac_address = fields[fields.index("lladdr") + 1]
+
+        except (ValueError, IndexError):
+            continue
+
+        if not is_valid_ipv4(ip_address):
+            continue
+
+        neighbours[normalise_mac(mac_address)] = ip_address
+
+    return neighbours
+
+
+def get_extender_ip(mac_address, neighbours):
+    """Return the IP associated with an extender MAC address."""
+
+    return neighbours.get(
+        normalise_mac(mac_address),
+        ""
+    )
+
+
+def get_loss_value(history):
+    """
+    Return rounded packet-loss percentage for a history deque.
+
+    Return '-' if no valid tests have been recorded.
+    """
+
+    samples = len(history)
+
+    if samples == 0:
+        return "-"
+
+    successful = sum(history)
+    loss_percentage = ((samples - successful) / samples) * 100
+
+    return f"{loss_percentage:.0f}"
+
+
+###########################################################
+# Process command-line arguments
+###########################################################
+
+parser = argparse.ArgumentParser(
+    description="Monitor mesh availability through a network interface"
+)
+
+parser.add_argument(
+    "interface",
+    help="Monitoring interface, for example wlan0 or eth0"
+)
+
+args = parser.parse_args()
+
+MONITOR_INTERFACE = args.interface
+
+
+###########################################################
+# Validate the selected interface
+###########################################################
+
+interface_path = f"/sys/class/net/{MONITOR_INTERFACE}"
+
+if not os.path.exists(interface_path):
+    parser.error(
+        f"Interface '{MONITOR_INTERFACE}' does not exist"
+    )
+
+print(f"Monitoring interface: {MONITOR_INTERFACE}")
+
+
+###########################################################
+# Read extender MAC addresses
+###########################################################
+
+absolute_path = os.path.dirname(
+    os.path.abspath(__file__)
+)
+
+devices_file = os.path.join(
+    absolute_path,
+    "mesh_devices.txt"
+)
 
 extenders = []
 
-with open(devices_file, 'r') as file:
+with open(devices_file, "r") as file:
     for line in file:
-        line = line.strip()
+        mac_address = line.strip()
 
-        if line:
-            extenders.append(line)
+        if not mac_address:
+            continue
+
+        extenders.append(mac_address)
 
 
-### Rolling availability history for each extender ###
-# Only valid tests are included in the loss calculation.
-# If the Pi itself loses Wi-Fi, those samples are NOT
-# counted as extender packet loss.
+if not extenders:
+    print(
+        f"Warning: no extender MAC addresses were found "
+        f"in {devices_file}"
+    )
 
-LOSS_WINDOW = 50
+
+###########################################################
+# Create rolling histories
+###########################################################
 
 extender_history = {
-    mac: deque(maxlen=LOSS_WINDOW)
-    for mac in extenders
+    mac_address: deque(maxlen=LOSS_WINDOW)
+    for mac_address in extenders
 }
 
 
-### Get current date/time ###
+###########################################################
+# Create the CSV filename
+###########################################################
 
-now = datetime.now()
-date_time = now.strftime("%Y%m%d%H%M%S")
+hostname = run_command(
+    [
+        "/bin/hostname"
+    ]
+)
 
+if not hostname:
+    hostname = "unknown"
 
-### Define file to save results ###
+date_time = datetime.now().strftime(
+    "%Y%m%d%H%M%S"
+)
 
-hostname = subprocess.check_output(
-    "hostname",
-    shell=True,
-    text=True
-).strip()
+result_filename = (
+    f"monitor_mesh_{hostname}_"
+    f"{MONITOR_INTERFACE}_{date_time}.csv"
+)
 
-result_file = (
-    absolute_path
-    + "/monitor_mesh_"
-    + hostname
-    + "_"
-    + date_time
-    + ".csv"
+result_file = os.path.join(
+    absolute_path,
+    result_filename
 )
 
 print(f"Creating result file {result_file}")
 
 
-### Create symlink to current results file ###
+###########################################################
+# Create symlink to the current CSV
+###########################################################
 
-sym_link = (
-    absolute_path
-    + "/monitor_mesh_"
-    + hostname
-    + ".csv"
+symlink_filename = (
+    f"monitor_mesh_{hostname}_"
+    f"{MONITOR_INTERFACE}.csv"
+)
+
+sym_link = os.path.join(
+    absolute_path,
+    symlink_filename
 )
 
 if os.path.lexists(sym_link):
@@ -89,450 +501,269 @@ if os.path.lexists(sym_link):
 
 os.symlink(result_file, sym_link)
 
-print(f"Creating sym link {sym_link} to {result_file}")
-
-
-### Create headers ###
-
-headers = (
-    "Date,"
-    "BSSID,"
-    "ESSID,"
-    "Freq,"
-    "Signal,"
-    "WiFi,"
-    "Latency,"
-    "GW_IP,"
-    "Google_IP,"
-    "Google_FQDN_v4,"
-    "Google_FQDN_v6"
+print(
+    f"Creating symlink {sym_link} "
+    f"to {result_file}"
 )
 
+
+###########################################################
+# Create CSV headers
+###########################################################
+
+headers = [
+    "Date",
+    "BSSID",
+    "ESSID",
+    "Freq",
+    "Signal",
+    "Interface",
+    "Link",
+    "Latency",
+    "GW_IP",
+    "Google_IP",
+    "Google_FQDN_v4",
+    "Google_FQDN_v6"
+]
+
 for mac_address in extenders:
+    extender_name = (
+        "Ext_"
+        + mac_address[-5:].replace(":", "")
+    )
 
-    ext_name = "Ext_" + mac_address[-5:]
-    ext_name = ext_name.replace(":", "")
-
-    headers = (
-        headers
-        + ","
-        + ext_name
-        + ","
-        + ext_name
-        + "_LossPct"
+    headers.append(extender_name)
+    headers.append(
+        extender_name + "_LossPct"
     )
 
 
-### Create result file ###
+with open(
+    result_file,
+    "w",
+    newline=""
+) as csv_file:
 
-with open(result_file, 'w') as f:
-    f.write(headers)
-    f.write("\n")
+    csv_writer = csv.writer(csv_file)
+    csv_writer.writerow(headers)
 
 
-### Loop continuously ###
+###########################################################
+# Monitoring loop
+###########################################################
 
 while True:
 
-    #####################################################
-    # Check whether wlan0 has an IPv4 address
-    #####################################################
+    print()
+    print(
+        f"Checking interface "
+        f"{MONITOR_INTERFACE}..."
+    )
 
-    try:
 
-        my_ip_cmd = (
-            "ip -4 addr show wlan0 | "
-            "awk '/inet / {print $2}' | "
-            "cut -d/ -f1"
-        )
+    #######################################################
+    # Check selected interface
+    #######################################################
 
-        my_ip = subprocess.check_output(
-            my_ip_cmd,
-            shell=True,
-            text=True
-        ).strip()
-
-    except:
-        my_ip = ""
-
+    my_ip = get_interface_ipv4(
+        MONITOR_INTERFACE
+    )
 
     if is_valid_ipv4(my_ip):
 
-        my_octets = my_ip.split('.')
+        octets = my_ip.split(".")
 
-        my_subnet = (
-            my_octets[0]
-            + "."
-            + my_octets[1]
-            + "."
-            + my_octets[2]
+        my_subnet = ".".join(
+            octets[:3]
         )
 
-        wifi_connected = True
-        wifi_status = "up"
+        link_available = True
+        link_status = "up"
 
-        print(f"My IP is {my_ip}")
-        print(f"My subnet is {my_subnet}")
+        print(
+            f"{MONITOR_INTERFACE} IP is "
+            f"{my_ip}"
+        )
+
+        print(
+            f"My subnet is {my_subnet}"
+        )
 
     else:
 
-        wifi_connected = False
-        wifi_status = "down"
         my_subnet = ""
+        link_available = False
+        link_status = "down"
 
         print(
-            "WARNING: wlan0 has no IPv4 address "
-            "- WiFi appears DOWN"
+            f"WARNING: {MONITOR_INTERFACE} "
+            f"has no IPv4 address"
         )
 
 
-    #####################################################
-    # Populate ARP table
-    #####################################################
+    #######################################################
+    # Populate neighbour table
+    #######################################################
 
-    if wifi_connected:
+    if link_available:
 
-        nmap_cmd = (
-            "/usr/bin/nmap -sP -n "
-            + my_subnet
-            + ".1-253"
+        print(
+            f"Scanning {my_subnet}.1-253 "
+            f"through {MONITOR_INTERFACE}..."
         )
 
-        subprocess.run(
-            nmap_cmd,
-            shell=True,
-            text=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
+        scan_subnet(
+            my_subnet,
+            MONITOR_INTERFACE
+        )
+
+        neighbours = get_neighbour_table(
+            MONITOR_INTERFACE
         )
 
     else:
 
         print(
-            "Skipping network scan "
-            "- WiFi is DOWN"
+            "Skipping network scan because "
+            "the interface is unavailable"
         )
 
-
-    #####################################################
-    # Get Wi-Fi information
-    #####################################################
-
-    bssid_cmd = (
-        "/sbin/iwgetid -a | "
-        "/usr/bin/awk -F ': ' '{printf $2}'"
-    )
-
-    essid_cmd = (
-        "/sbin/iwgetid | "
-        "/usr/bin/awk -F ':' '{printf $2}'"
-    )
-
-    signal_cmd = (
-        "/sbin/iwconfig wlan0 | "
-        "grep 'Signal level' | "
-        "/usr/bin/awk -F '=-' '{print $2}' | "
-        "/usr/bin/awk -F ' dBm' '{print $1}'"
-    )
-
-    freq_cmd = (
-        "/sbin/iwconfig wlan0 | "
-        "grep 'Frequency' | "
-        "/usr/bin/awk -F ' ' '{print $2}' | "
-        "/usr/bin/awk -F ':' '{print $2}'"
-    )
+        neighbours = {}
 
 
-    print("Getting wifi info...")
+    #######################################################
+    # Get wireless information
+    #######################################################
 
-
-    try:
-        bssid = subprocess.check_output(
-            bssid_cmd,
-            shell=True,
-            text=True
-        ).strip()
-
-        if not bssid:
-            bssid = "-"
-
-    except:
-        bssid = "-"
-
-
-    try:
-        essid = subprocess.check_output(
-            essid_cmd,
-            shell=True,
-            text=True
-        ).strip()
-
-        if not essid:
-            essid = "-"
-
-    except:
-        essid = "-"
-
-
-    try:
-        signal = subprocess.check_output(
-            signal_cmd,
-            shell=True,
-            text=True
-        ).strip()
-
-        if not signal:
-            signal = "-"
-
-    except:
-        signal = "-"
-
-
-    try:
-        freq = subprocess.check_output(
-            freq_cmd,
-            shell=True,
-            text=True
-        ).strip()
-
-        if not freq:
-            freq = "-"
-
-    except:
-        freq = "-"
-
-
-    #####################################################
-    # Ping Gateway and Internet
-    #####################################################
-
-    if wifi_connected:
-
-        state_gw_ip_cmd = (
-            "ping -c 1 -W 2 "
-            + my_subnet
-            + ".254 > /dev/null 2>&1"
+    bssid, essid, frequency, signal = (
+        get_wifi_information(
+            MONITOR_INTERFACE
         )
+    )
 
-        try:
 
-            ping_result = subprocess.run(
-                state_gw_ip_cmd,
-                shell=True
+    #######################################################
+    # Gateway test
+    #######################################################
+
+    gateway = get_interface_gateway(
+        MONITOR_INTERFACE
+    )
+
+    # wlan0 may deliberately have no default route because
+    # dhcpcd.conf contains "nogateway". In that case test
+    # the expected .254 gateway on the local subnet.
+    if not gateway and my_subnet:
+        gateway = my_subnet + ".254"
+
+    if (
+        link_available
+        and is_valid_ipv4(gateway)
+    ):
+
+        gateway_status = (
+            "up"
+            if ping_host(
+                gateway,
+                MONITOR_INTERFACE,
+                ip_version=4
             )
-
-            if ping_result.returncode == 0:
-                state_gw_ip = "up"
-            else:
-                state_gw_ip = "down"
-
-        except:
-            state_gw_ip = "down"
+            else "down"
+        )
 
     else:
 
-        state_gw_ip = "down"
+        gateway_status = "down"
 
 
-    #####################################################
-    # Google IPv4 address
-    #####################################################
+    #######################################################
+    # Internet tests
+    #######################################################
 
-    try:
+    if link_available:
 
-        ping_result = subprocess.run(
-            [
-                "/bin/ping",
-                "-c", "1",
-                "-W", "2",
-                "8.8.8.8"
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-            check=False
+        google_ip_status = (
+            "up"
+            if ping_host(
+                "8.8.8.8",
+                MONITOR_INTERFACE,
+                ip_version=4
+            )
+            else "down"
         )
 
-        if ping_result.returncode == 0:
-            state_google_ip = "up"
-        else:
-            state_google_ip = "down"
-
-    except:
-        state_google_ip = "down"
-
-
-    #####################################################
-    # Google FQDN IPv4
-    #####################################################
-
-    try:
-
-        ping_result = subprocess.run(
-            [
-                "/bin/ping",
-                "-4",
-                "-c", "1",
-                "-W", "2",
-                "google.ie"
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-            check=False
+        google_fqdn_v4_status = (
+            "up"
+            if ping_host(
+                "google.ie",
+                MONITOR_INTERFACE,
+                ip_version=4
+            )
+            else "down"
         )
 
-        if ping_result.returncode == 0:
-            state_google_fqdn_v4 = "up"
-        else:
-            state_google_fqdn_v4 = "down"
-
-    except:
-        state_google_fqdn_v4 = "down"
-
-
-    #####################################################
-    # Google FQDN IPv6
-    #####################################################
-
-    try:
-
-        ping_result = subprocess.run(
-            [
-                "/bin/ping",
-                "-6",
-                "-c", "1",
-                "-W", "2",
-                "google.ie"
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-            check=False
+        google_fqdn_v6_status = (
+            "up"
+            if ping_host(
+                "google.ie",
+                MONITOR_INTERFACE,
+                ip_version=6
+            )
+            else "down"
         )
 
-        if ping_result.returncode == 0:
-            state_google_fqdn_v6 = "up"
-        else:
-            state_google_fqdn_v6 = "down"
+        latency = get_latency(
+            "www.google.com",
+            MONITOR_INTERFACE
+        )
 
-    except:
-        state_google_fqdn_v6 = "down"
+    else:
 
-
-    #####################################################
-    # Google latency
-    #####################################################
-
-    latency_cmd = (
-        "ping -4 -c 1 -W 2 www.google.com | "
-        "grep -oP '.*time=\\K[0-9.]+'"
-    )
-
-    try:
-
-        latency = subprocess.check_output(
-            latency_cmd,
-            shell=True,
-            text=True
-        ).strip()
-
-        if not latency:
-            latency = "-"
-
-    except:
-
+        google_ip_status = "down"
+        google_fqdn_v4_status = "down"
+        google_fqdn_v6_status = "down"
         latency = "-"
 
 
-    #####################################################
-    # Get time
-    #####################################################
+    #######################################################
+    # Create base CSV row
+    #######################################################
 
-    now = datetime.now()
-
-    dt_string = now.strftime(
+    date_string = datetime.now().strftime(
         "%d/%m/%Y %H:%M:%S"
     )
 
-
-    #####################################################
-    # Create row of results
-    #####################################################
-
-    # Signal already comes back as a positive number from
-    # the awk command, so prefix it with a minus sign.
-    if signal != "-":
-        signal_value = "-" + signal
-    else:
-        signal_value = "-"
-
-
-    results = (
-        dt_string
-        + ","
-        + bssid
-        + ","
-        + essid
-        + ","
-        + freq
-        + ","
-        + signal_value
-        + ","
-        + wifi_status
-        + ","
-        + latency
-        + ","
-        + state_gw_ip
-        + ","
-        + state_google_ip
-        + ","
-        + state_google_fqdn_v4
-        + ","
-        + state_google_fqdn_v6
-    )
+    results = [
+        date_string,
+        bssid,
+        essid,
+        frequency,
+        signal,
+        MONITOR_INTERFACE,
+        link_status,
+        latency,
+        gateway_status,
+        google_ip_status,
+        google_fqdn_v4_status,
+        google_fqdn_v6_status
+    ]
 
 
-    #####################################################
-    # Loop across extenders
-    #####################################################
+    #######################################################
+    # Test each extender
+    #######################################################
 
     for mac_address in extenders:
 
-        # Always initialise values for this extender.
-
+        state = "-"
         ip_address = ""
-        state = "down"
 
+        if link_available:
 
-        #################################################
-        # Only test extenders if Pi Wi-Fi is available
-        #################################################
-
-        if wifi_connected:
-
-            ### Get IP address from ARP table ###
-
-            cmd = (
-                "/usr/sbin/arp -n | "
-                "grep -i '"
-                + mac_address
-                + "' | "
-                "/usr/bin/awk '{printf $1}'"
+            ip_address = get_extender_ip(
+                mac_address,
+                neighbours
             )
-
-            try:
-
-                ip_address = subprocess.check_output(
-                    cmd,
-                    shell=True,
-                    text=True
-                ).strip()
-
-            except subprocess.CalledProcessError:
-
-                ip_address = ""
-
 
             if ip_address:
 
@@ -542,6 +773,24 @@ while True:
                     f"{ip_address}"
                 )
 
+                ping_successful = ping_host(
+                    ip_address,
+                    MONITOR_INTERFACE,
+                    ip_version=4
+                )
+
+                if ping_successful:
+                    state = "up"
+                    extender_history[
+                        mac_address
+                    ].append(1)
+
+                else:
+                    state = "down"
+                    extender_history[
+                        mac_address
+                    ].append(0)
+
             else:
 
                 print(
@@ -550,110 +799,35 @@ while True:
                     f"not found"
                 )
 
-
-            #################################################
-            # Ping extender
-            #################################################
-
-            if is_valid_ipv4(ip_address):
-
-                try:
-
-                    ping_result = subprocess.run(
-                        [
-                            "/bin/ping",
-                            "-c", "1",
-                            "-W", "2",
-                            ip_address
-                        ],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=5,
-                        check=False
-                    )
-
-                    if ping_result.returncode == 0:
-                        state = "up"
-                    else:
-                        state = "down"
-
-                except (
-                    subprocess.SubprocessError,
-                    OSError
-                ) as error:
-
-                    print(
-                        f"Ping error for "
-                        f"{ip_address}: "
-                        f"{error}"
-                    )
-
-                    state = "down"
-
-            else:
-
-                print(
-                    f"No valid IP address "
-                    f"for {mac_address}"
-                )
-
                 state = "down"
 
-
-            #################################################
-            # Update rolling loss
-            #################################################
-
-            if state == "up":
-                extender_history[mac_address].append(1)
-            else:
-                extender_history[mac_address].append(0)
-
+                # The interface is working, but the extender
+                # wasn't found in the neighbour table.
+                # Count this as extender unavailability.
+                extender_history[
+                    mac_address
+                ].append(0)
 
         else:
 
-            #################################################
-            # Pi Wi-Fi itself is down.
-            #
-            # Extender availability is unknown, so DON'T
-            # count this as extender packet loss.
-            #################################################
+            # The selected Pi interface is unavailable.
+            # Extender status is unknown, so don't add a
+            # failure to the extender's rolling history.
 
             state = "-"
 
             print(
                 f"{mac_address}: not tested "
-                f"- Pi WiFi is DOWN"
+                f"because {MONITOR_INTERFACE} "
+                f"is unavailable"
             )
 
 
-        #################################################
-        # Calculate rolling loss
-        #################################################
-
-        samples = len(
+        loss_value = get_loss_value(
             extender_history[mac_address]
         )
 
-        if samples > 0:
-
-            successful = sum(
-                extender_history[mac_address]
-            )
-
-            loss_pct = (
-                (samples - successful)
-                / samples
-            ) * 100
-
-            loss_value = f"{loss_pct:.0f}"
-
-        else:
-
-            loss_value = "-"
-
-
-        if wifi_connected:
+        if link_available:
 
             print(
                 f"{mac_address}: "
@@ -661,25 +835,19 @@ while True:
                 f"({loss_value}% loss)"
             )
 
-
-        #################################################
-        # Add extender result to CSV
-        #################################################
-
-        results = (
-            results
-            + ","
-            + state
-            + ","
-            + loss_value
-        )
+        results.append(state)
+        results.append(loss_value)
 
 
-    #####################################################
-    # Write complete row to CSV
-    #####################################################
+    #######################################################
+    # Write CSV row
+    #######################################################
 
-    with open(result_file, 'a') as f:
+    with open(
+        result_file,
+        "a",
+        newline=""
+    ) as csv_file:
 
-        f.write(results)
-        f.write("\n")
+        csv_writer = csv.writer(csv_file)
+        csv_writer.writerow(results)
