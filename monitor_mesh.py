@@ -74,14 +74,14 @@ def get_interface_ipv4(interface):
 
     output = run_command(
         [
-            "/usr/sbin/ip",
+            "ip",
             "-4",
             "-o",
             "addr",
             "show",
             "dev",
             interface
-        ]
+ 	] 
     )
 
     for line in output.splitlines():
@@ -112,7 +112,7 @@ def get_interface_gateway(interface):
 
     output = run_command(
         [
-            "/usr/sbin/ip",
+            "ip",
             "-4",
             "route",
             "show",
@@ -322,7 +322,7 @@ def get_neighbour_table(interface):
 
     output = run_command(
         [
-            "/usr/sbin/ip",
+            "ip",
             "neigh",
             "show",
             "dev",
