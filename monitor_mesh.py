@@ -280,7 +280,7 @@ def get_latency(host, interface):
         )
 
         if latency_match:
-            return latency_match.group(1)
+            return str(round(float(latency_match.group(1))))
 
     except (subprocess.SubprocessError, OSError):
         pass
@@ -519,7 +519,7 @@ headers = [
     "Signal",
     "Interface",
     "Link",
-    "Latency",
+    "Latency(ms)",
     "GW_IP",
     "Google_IP",
     "Google_FQDN_v4",
